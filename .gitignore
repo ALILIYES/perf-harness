@@ -1,0 +1,17 @@
+# 依赖与构建产物
+node_modules/
+perfetto-ui/
+perfetto-ui.zip
+
+# 本地配置（明文 API key，勿提交）
+perf-harness.config.json
+
+# 测试产物
+test/.chrome-profile/
+test/*.png
+
+# 工具状态目录
+.workbuddy/
+
+# 设计文档（本地保留，不发布）
+Perf Harness/

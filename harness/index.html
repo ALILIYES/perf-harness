@@ -1,0 +1,533 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Perf Harness</title>
+<link rel="stylesheet" href="/vendor/xterm/css/xterm.css">
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #161a22;
+    --border: #262c38;
+    --text: #d7dce4;
+    --text-dim: #8b93a3;
+    --accent: #4f8cff;
+  }
+  * { box-sizing: border-box; }
+  /* 页面严格一屏高、任何方向都不允许滚动——xterm 屏幕比容器高出的零碎像素
+     （单元格高度测量与渲染的亚像素差）一律裁掉，杜绝"打字时页面被顶长" */
+  html, body { height: 100%; margin: 0; overflow: hidden; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* Top bar */
+  #topbar {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 6px 12px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    flex: 0 0 auto;
+  }
+  #brand { font-weight: 600; letter-spacing: 0.3px; }
+  #harness-status {
+    font-size: 12px;
+    color: var(--text-dim);
+    font-family: ui-monospace, Consolas, monospace;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Trace tabs（Perfetto 面板上方的文件 tab 条） */
+  #trace-tabs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    padding: 0 6px;
+    overflow-x: auto;
+    flex: 0 0 auto;
+    min-height: 30px;
+  }
+  .trace-tab {
+    background: transparent;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    color: var(--text-dim);
+    font: 12px/1.2 ui-monospace, Consolas, monospace;
+    padding: 8px 10px 6px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .trace-tab:hover { color: var(--text); }
+  .trace-tab.active { color: var(--text); border-bottom-color: var(--accent); }
+  #trace-tabs.switching .trace-tab { opacity: 0.5; pointer-events: none; }
+  #trace-tabs-status {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--text-dim);
+    white-space: nowrap;
+    padding-left: 8px;
+  }
+  #trace-tabs-refresh,
+  #trace-tab-add {
+    background: none;
+    border: 0;
+    color: var(--text-dim);
+    cursor: pointer;
+    font-size: 14px;
+    padding: 4px 6px;
+    flex: 0 0 auto;
+  }
+  #trace-tabs-refresh:hover,
+  #trace-tab-add:hover { color: var(--text); }
+
+  /* Settings button + modal */
+  #settings-btn {
+    margin-left: auto;
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text-dim);
+    border-radius: 4px;
+    padding: 2px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  #settings-btn:hover { color: var(--text); border-color: var(--accent); }
+  #settings-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+  }
+  #settings-overlay.open { display: flex; }
+  #settings-modal {
+    width: 380px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 18px;
+  }
+  #settings-modal h2 { margin: 0 0 12px; font-size: 14px; }
+  .settings-field { margin-bottom: 10px; }
+  .settings-field label { display: block; font-size: 12px; color: var(--text-dim); margin-bottom: 3px; }
+  .settings-field input {
+    width: 100%;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--text);
+    padding: 6px 8px;
+    font: 13px ui-monospace, Consolas, monospace;
+  }
+  .settings-field input:focus { outline: none; border-color: var(--accent); }
+  .settings-hint { font-size: 12px; color: var(--text-dim); margin: 4px 0 0; }
+  #settings-status { font-size: 12px; min-height: 16px; margin: 6px 0; }
+  #settings-status.error { color: #f85149; }
+  #settings-status.ok { color: #3fb950; }
+  .settings-actions { display: flex; gap: 8px; justify-content: flex-end; }
+  .settings-actions button {
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 5px 14px;
+    font-size: 12px;
+    cursor: pointer;
+    background: transparent;
+    color: var(--text);
+  }
+  #settings-save { background: var(--accent); border-color: var(--accent); color: #fff; }
+  #settings-clear { color: #f85149; margin-right: auto; }
+
+  /* Split layout */
+  #split { display: flex; flex: 1 1 auto; min-height: 0; }
+  #perfetto-pane {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  #perfetto-frame {
+    flex: 1 1 auto;
+    min-height: 0;
+    width: 100%;
+    border: 0;
+    background: #fff;
+  }
+  #divider {
+    flex: 0 0 5px;
+    cursor: col-resize;
+    background: var(--border);
+  }
+  #divider:hover, #divider.dragging { background: var(--accent); }
+  #terminal-container {
+    flex: 0 0 520px;
+    min-width: 300px;
+    min-height: 0;
+    background: #0f1115;
+    border-left: 1px solid var(--border);
+    padding: 6px 0 6px 8px;
+    overflow: hidden; /* 裁掉 xterm 屏幕比容器高出的零碎像素，不外溢撑高父级 */
+  }
+  #terminal-container .xterm { height: 100%; }
+</style>
+</head>
+<body>
+<header id="topbar">
+  <span id="brand">Perf Harness</span>
+  <span id="harness-status">controller: 初始化…</span>
+  <button id="settings-btn" type="button">⚙ 设置</button>
+</header>
+<main id="split">
+  <div id="perfetto-pane">
+    <div id="trace-tabs">
+      <button id="trace-tab-add" type="button" title="添加 trace 文件（上传到 traces/ 目录）">+</button>
+      <input id="trace-tab-add-input" type="file" style="display:none">
+      <span id="trace-tabs-status"></span>
+      <button id="trace-tabs-refresh" type="button" title="重新扫描 traces/ 目录">↻</button>
+    </div>
+    <iframe id="perfetto-frame" title="Perfetto UI"></iframe>
+  </div>
+  <div id="divider"></div>
+  <div id="terminal-container" title="选择：Shift+拖拽（pi 占用了鼠标）&#10;复制：Ctrl+Shift+C 或选中后右键&#10;粘贴：Ctrl+Shift+V"></div>
+</main>
+
+<script>
+// 横向滚动兜底：document 和终端面板在设计上永远不该滚动（xterm 自己的
+// .xterm-viewport 纵向滚动和 trace tab 条不受影响）。IME 组合等场景下浏览器
+// 会把聚焦元素 scroll-into-view——terminal.js 已把组合元素钳回可见区域，
+// 这里再兜一层：任何对 document/面板的滚动立即归零，界面永不偏移。
+(function () {
+  var panel = document.getElementById('terminal-container');
+  window.addEventListener('scroll', function (e) {
+    var t = e.target;
+    if (t === document) t = document.documentElement;
+    if (t !== document.documentElement && t !== document.body && t !== panel) return;
+    if (t.scrollLeft || t.scrollTop) { t.scrollLeft = 0; t.scrollTop = 0; }
+  }, true);
+})();
+</script>
+
+<div id="settings-overlay">
+  <div id="settings-modal">
+    <h2>设置</h2>
+    <div class="settings-field">
+      <label for="cfg-provider">Provider</label>
+      <input id="cfg-provider" list="cfg-provider-list" placeholder="如 moonshotai">
+      <datalist id="cfg-provider-list">
+        <option value="moonshotai">Kimi / Moonshot（国际站）</option>
+        <option value="moonshotai-cn">Kimi / Moonshot（国内站）</option>
+        <option value="kimi-coding">Kimi Coding</option>
+        <option value="openai">OpenAI</option>
+        <option value="anthropic">Anthropic</option>
+        <option value="google">Google</option>
+        <option value="openrouter">OpenRouter</option>
+      </datalist>
+    </div>
+    <div class="settings-field">
+      <label for="cfg-apikey">API Key</label>
+      <input id="cfg-apikey" type="password" autocomplete="off">
+      <p class="settings-hint" id="cfg-key-hint"></p>
+    </div>
+    <div class="settings-field">
+      <label for="cfg-model">Model（可选）</label>
+      <input id="cfg-model" placeholder="如 kimi-k2-0905-preview，留空用 provider 默认">
+    </div>
+    <p class="settings-hint" id="cfg-source-hint"></p>
+    <div id="settings-status"></div>
+    <div class="settings-actions">
+      <button id="settings-clear" type="button">清除已保存配置</button>
+      <button id="settings-cancel" type="button">取消</button>
+      <button id="settings-save" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  // Perfetto UI iframe：先用干净 URL 启动 UI，再由父页面同源调用
+  // app.openTraceFromFile() 加载 trace——避免 ?url= 查询串与 UI 路由互相触发
+  // 导致的加载↔丢弃死循环。?trace=<path-or-url> 可覆盖默认 trace，?trace=none 不自动加载。
+  // tab 条列出 /api/traces（traces/ 目录）的文件，点击即热切换并同步 URL；
+  // 仍是单 iframe 架构，切换会丢弃上一份 trace 的界面状态（视口/钉轨道/标记）。
+  (function () {
+    var iframe = document.getElementById('perfetto-frame');
+    var tabsEl = document.getElementById('trace-tabs');
+    var statusEl = document.getElementById('trace-tabs-status');
+    var refreshBtn = document.getElementById('trace-tabs-refresh');
+    var addBtn = document.getElementById('trace-tab-add');
+    var addInput = document.getElementById('trace-tab-add-input');
+    var params = new URLSearchParams(location.search);
+    var currentTrace = null;  // 当前激活 tab 对应的路径
+    var switching = false;    // 切换/初始加载中屏蔽 tab 点击
+    iframe.src = '/ui/index.html';
+
+    // 轮询等 iframe 内 app 就绪（UI 启动要几秒）
+    function waitForApp(onReady, onGiveUp) {
+      var tries = 0;
+      var timer = setInterval(function () {
+        var app;
+        try { app = iframe.contentWindow && iframe.contentWindow.app; } catch (e) { return; }
+        if (!app || typeof app.openTraceFromFile !== 'function') {
+          if (++tries > 120) { // 60s 放弃（UI 未就绪）
+            clearInterval(timer);
+            if (onGiveUp) onGiveUp();
+          }
+          return;
+        }
+        clearInterval(timer);
+        onReady(app);
+      }, 500);
+    }
+
+    function setStatus(t) { statusEl.textContent = t || ''; }
+
+    function syncActive() {
+      var tabs = tabsEl.querySelectorAll('.trace-tab');
+      for (var i = 0; i < tabs.length; i++) {
+        tabs[i].classList.toggle('active', tabs[i].dataset.path === currentTrace);
+      }
+    }
+
+    // 加载 trace 进 iframe，resolve(true/false)；成功后更新 currentTrace + URL
+    function loadTrace(trace) {
+      return new Promise(function (resolve) {
+        var absTraceUrl = new URL(trace, location.origin).href;
+        setStatus('加载中…');
+        waitForApp(function (app) {
+          fetch(absTraceUrl)
+            .then(function (r) {
+              if (!r.ok) throw new Error('http ' + r.status);
+              return r.blob();
+            })
+            .then(function (blob) {
+              var name = absTraceUrl.split('/').pop() || 'trace';
+              app.openTraceFromFile(new File([blob], name, { type: blob.type }));
+              currentTrace = trace;
+              history.replaceState(null, '', '?trace=' + encodeURIComponent(trace));
+              setStatus('');
+              resolve(true);
+            })
+            .catch(function (e) {
+              setStatus('加载失败: ' + e.message);
+              resolve(false);
+            });
+        }, function () {
+          setStatus('Perfetto UI 未就绪');
+          resolve(false);
+        });
+      });
+    }
+
+    function switchTrace(path) {
+      if (switching || path === currentTrace) return;
+      switching = true;
+      tabsEl.classList.add('switching');
+      loadTrace(path).then(function () {
+        switching = false;
+        tabsEl.classList.remove('switching');
+        syncActive();
+      });
+    }
+
+    function renderTabs(names) {
+      var old = tabsEl.querySelectorAll('.trace-tab');
+      for (var i = 0; i < old.length; i++) old[i].remove();
+      names.forEach(function (name) {
+        var path = '/traces/' + name;
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'trace-tab';
+        b.textContent = name;
+        b.title = path;
+        b.dataset.path = path;
+        b.addEventListener('click', function () { switchTrace(path); });
+        tabsEl.insertBefore(b, addBtn); // tab 在「+」按钮左侧
+      });
+      syncActive();
+    }
+
+    function refreshTabs() {
+      return fetch('/api/traces', { cache: 'no-store' })
+        .then(function (r) { return r.json(); })
+        .then(function (j) { renderTabs(j.traces || []); })
+        .catch(function () { setStatus('trace 列表加载失败'); });
+    }
+    refreshBtn.addEventListener('click', refreshTabs);
+
+    // 「+」上传 trace：文件流式 POST 到 /api/traces（存入 traces/），
+    // 成功后刷新 tab 条并切到新 trace。重名由 server 自动加后缀。
+    addBtn.addEventListener('click', function () { addInput.click(); });
+    addInput.addEventListener('change', function () {
+      var file = addInput.files && addInput.files[0];
+      addInput.value = ''; // 允许重复选同一文件
+      if (!file) return;
+      setStatus('上传 ' + file.name + ' 中…');
+      fetch('/api/traces?name=' + encodeURIComponent(file.name), { method: 'POST', body: file })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (!j.ok) throw new Error(j.error || '上传失败');
+          return refreshTabs().then(function () { switchTrace('/traces/' + j.name); });
+        })
+        .catch(function (e) { setStatus('上传失败: ' + e.message); });
+    });
+
+    // 初始加载：?trace= 指定，默认 example.json，none 表示不自动加载
+    var initial = params.get('trace') || '/traces/example.json';
+    refreshTabs();
+    if (initial !== 'none') {
+      switching = true;
+      tabsEl.classList.add('switching');
+      loadTrace(initial).then(function () {
+        switching = false;
+        tabsEl.classList.remove('switching');
+        syncActive();
+      });
+    }
+  })();
+
+  // Draggable split divider. Notifies the terminal via a synthetic resize.
+  // 拖动期间禁用 iframe 的 pointer-events——否则鼠标移到 iframe 上方时
+  // mousemove 被 iframe 吞掉，拖动会卡住/抖动。宽度更新用 rAF 节流。
+  // 4px 拖拽阈值：点击终端对焦时的手滑不会被误判为拖拽（面板被误拖宽、
+  // 把 Perfetto 挤窄的反馈曾因此出现）。双击分割线恢复默认宽度。
+  (function () {
+    var divider = document.getElementById('divider');
+    var termPanel = document.getElementById('terminal-container');
+    var iframe = document.getElementById('perfetto-frame');
+    var DEFAULT_BASIS = 520;
+    divider.addEventListener('mousedown', function (e) {
+      // 不 preventDefault：Chrome 里拦截 mousedown 默认行为会抑制后续 dblclick，
+      // 双击复位会失效；文本选择已由拖拽期的 userSelect:none 覆盖。
+      divider.classList.add('dragging');
+      iframe.style.pointerEvents = 'none';
+      document.body.style.userSelect = 'none';
+      var startX = e.clientX;
+      var moved = false, pending = -1, raf = 0;
+      function onMove(ev) {
+        if (!moved && Math.abs(ev.clientX - startX) < 4) return; // 阈值内不动宽度
+        moved = true;
+        pending = ev.clientX;
+        if (raf) return;
+        raf = requestAnimationFrame(function () {
+          raf = 0;
+          var w = window.innerWidth - pending - 2;
+          w = Math.max(300, Math.min(window.innerWidth - 320, w));
+          termPanel.style.flexBasis = w + 'px';
+        });
+      }
+      function onUp() {
+        divider.classList.remove('dragging');
+        iframe.style.pointerEvents = '';
+        document.body.style.userSelect = '';
+        if (raf) { cancelAnimationFrame(raf); raf = 0; }
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        if (moved) window.dispatchEvent(new Event('resize'));
+      }
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+    divider.addEventListener('dblclick', function () {
+      termPanel.style.flexBasis = DEFAULT_BASIS + 'px';
+      window.dispatchEvent(new Event('resize'));
+    });
+  })();
+</script>
+<script>
+  // 设置面板：读写 /api/config（perf-harness.config.json）。
+  // 保存成功后 server 会杀掉右侧 pi 进程，终端检测到这次预期内断连会自动重连，
+  // 新的 pi 进程以新配置（--provider/--model/--api-key）启动。
+  (function () {
+    var overlay = document.getElementById('settings-overlay');
+    var providerEl = document.getElementById('cfg-provider');
+    var keyEl = document.getElementById('cfg-apikey');
+    var modelEl = document.getElementById('cfg-model');
+    var keyHint = document.getElementById('cfg-key-hint');
+    var sourceHint = document.getElementById('cfg-source-hint');
+    var statusEl = document.getElementById('settings-status');
+
+    function setStatus(text, cls) {
+      statusEl.textContent = text || '';
+      statusEl.className = cls || '';
+    }
+    function close() { overlay.classList.remove('open'); }
+
+    function open() {
+      setStatus('');
+      keyEl.value = '';
+      fetch('/api/config', { cache: 'no-store' })
+        .then(function (r) { return r.json(); })
+        .then(function (cfg) {
+          providerEl.value = cfg.provider || '';
+          modelEl.value = cfg.model || '';
+          keyEl.placeholder = cfg.api_key_set ? '留空保持不变' : '未设置';
+          keyHint.textContent = cfg.api_key_set ? ('当前 key：' + cfg.api_key_preview) : '';
+          sourceHint.textContent = (cfg.source === 'env'
+            ? '当前配置来自环境变量；保存后网页配置优先。'
+            : '') + '配置写入 perf-harness.config.json（明文保存 key，勿提交 git），同时作用于右侧 pi 终端。';
+          overlay.classList.add('open');
+        })
+        .catch(function (e) { setStatus('读取配置失败: ' + e.message, 'error'); });
+    }
+
+    function save(body) {
+      setStatus('保存中…');
+      // 保存成功时 server 会杀 PTY；提前告知终端这次断连要自动重连。
+      // 失败则取消，避免下次真实断连被误判为预期重启。
+      if (window.perfHarnessTerminal) window.perfHarnessTerminal.expectRestart();
+      fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+        .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+        .then(function (res) {
+          if (!res.ok || !res.body.ok) {
+            if (window.perfHarnessTerminal) window.perfHarnessTerminal.cancelRestart();
+            setStatus(res.body.error || '保存失败', 'error');
+            return;
+          }
+          setStatus('已保存，右侧 pi 终端正在以新配置重启…', 'ok');
+          setTimeout(close, 1500);
+        })
+        .catch(function (e) {
+          if (window.perfHarnessTerminal) window.perfHarnessTerminal.cancelRestart();
+          setStatus('保存失败: ' + e.message, 'error');
+        });
+    }
+
+    document.getElementById('settings-save').addEventListener('click', function () {
+      var body = { provider: providerEl.value.trim(), model: modelEl.value.trim() };
+      if (keyEl.value.trim()) body.api_key = keyEl.value.trim(); // 留空 = 保持不变
+      if (!body.provider && !body.model && !body.api_key) {
+        setStatus('没有要保存的内容（要清空请点「清除已保存配置」）', 'error');
+        return;
+      }
+      save(body);
+    });
+    document.getElementById('settings-clear').addEventListener('click', function () {
+      save({ provider: '', api_key: '', model: '' });
+    });
+    document.getElementById('settings-cancel').addEventListener('click', close);
+    overlay.addEventListener('click', function (e) { if (e.target === overlay) close(); });
+    document.getElementById('settings-btn').addEventListener('click', open);
+  })();
+</script>
+<script src="/vendor/xterm/lib/xterm.js"></script>
+<script src="/vendor/xterm-addon-fit/lib/addon-fit.js"></script>
+<script src="/harness/perfetto-controller.js" defer></script>
+<script src="/harness/terminal.js" defer></script>
+</body>
+</html>
